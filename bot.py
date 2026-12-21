@@ -15,6 +15,7 @@ import re
 import sqlite3
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     CallbackQuery,
@@ -181,6 +182,76 @@ async def add_game(m: Message):
     await m.answer(f"Добавил #{cur.lastrowid}: {parts[0]}\nПрямая ссылка для инсты: t.me/{(await m.bot.me()).username}?start=g{cur.lastrowid}")
 
 
+@dp.message(F.photo, F.caption.startswith("/edit"), is_admin)
+async def edit_game(m: Message):
+    body = m.caption[len("/edit"):].strip()
+    head, _, rest = body.partition(" ")
+    if not head.isdigit() or "|" not in rest:
+        await m.answer("Формат подписи к фото:\n/edit НОМЕР Название, синоним | Новый текст поста")
+        return
+    names, text = rest.split("|", 1)
+    parts = [p.strip() for p in names.split(",") if p.strip()]
+    text = text.strip()
+    if not parts or len(text) > 1024:
+        await m.answer("Название пустое или текст длиннее 1024 символов.")
+        return
+    cur = db.execute(
+        "UPDATE games SET title=?, aliases=?, photo=?, caption=? WHERE id=?",
+        (parts[0], "|".join(parts[1:]), m.photo[-1].file_id, text, int(head)),
+    )
+    db.commit()
+    await m.answer(f"Обновил #{head}." if cur.rowcount else f"Игры #{head} нет. Номера смотри в /list.")
+
+
+pending_broadcast: dict[int, tuple[int, int]] = {}  # admin_id -> (chat_id, message_id)
+
+
+@dp.message(Command("broadcast"), is_admin)
+async def broadcast_ask(m: Message):
+    src = m.reply_to_message
+    if not src:
+        await m.answer(
+            "Как разослать: отправь мне пост (фото с подписью или текст), "
+            "потом ответь на него (Reply) командой /broadcast."
+        )
+        return
+    n = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    pending_broadcast[m.from_user.id] = (src.chat.id, src.message_id)
+    await m.answer(
+        f"Разослать этот пост {n} пользователям, которые нажимали Старт?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Разослать", callback_data="bc:yes"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data="bc:no"),
+        ]]),
+    )
+
+
+@dp.callback_query(F.data.startswith("bc:"))
+async def broadcast_go(c: CallbackQuery):
+    if c.from_user.id not in ADMIN_IDS:
+        await c.answer()
+        return
+    job = pending_broadcast.pop(c.from_user.id, None)
+    await c.answer()
+    if c.data == "bc:no" or not job:
+        await c.message.edit_text("Рассылка отменена.")
+        return
+    await c.message.edit_text("Рассылаю…")
+    ok = fail = 0
+    for (uid,) in db.execute("SELECT id FROM users").fetchall():
+        try:
+            try:
+                await c.bot.copy_message(uid, job[0], job[1])
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+                await c.bot.copy_message(uid, job[0], job[1])
+            ok += 1
+        except Exception:
+            fail += 1  # заблокировал бота или удалил аккаунт
+        await asyncio.sleep(0.05)
+    await c.message.answer(f"Готово. Доставлено: {ok}. Не доставлено (заблокировали бота): {fail}.")
+
+
 @dp.message(Command("list"), is_admin)
 async def list_games(m: Message):
     rows = all_games()
@@ -205,6 +276,8 @@ async def admin_help(m: Message):
     await m.answer(
         "Админ-команды:\n"
         "• Отправь ФОТО с подписью: /add Название, синоним | Текст поста — добавить игру\n"
+        "• Фото с подписью: /edit НОМЕР Название | Текст — заменить игру (ссылка та же)\n"
+        "• /broadcast — ответом на свой пост: разослать всем, кто нажал Старт\n"
         "• /list — игры и ссылки для инсты\n"
         "• /del N — удалить игру\n"
         "• Перешли сюда любой пост из канала — покажу CHANNEL_ID\n"
