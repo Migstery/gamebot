@@ -1,0 +1,241 @@
+"""Бот-воронка: Instagram -> бот -> проверка подписки на канал -> пост с картинкой.
+
+Переменные окружения:
+  BOT_TOKEN     токен от @BotFather
+  CHANNEL_ID    числовой id канала (-100...), бот должен быть АДМИНОМ канала
+  CHANNEL_LINK  ссылка-приглашение на канал (https://t.me/+...)
+  ADMIN_IDS     твой Telegram id (несколько через запятую)
+  DATA_DIR      куда писать базу (по умолчанию ./data)
+"""
+import asyncio
+import difflib
+import logging
+import os
+import re
+import sqlite3
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    MessageOriginChannel,
+)
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0") or 0)
+CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "https://t.me/+C_5F0i5IvNpiZDUx")
+ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+DATA_DIR = os.environ.get("DATA_DIR", "data")
+
+os.makedirs(DATA_DIR, exist_ok=True)
+db = sqlite3.connect(os.path.join(DATA_DIR, "games.db"))
+db.row_factory = sqlite3.Row
+db.execute(
+    "CREATE TABLE IF NOT EXISTS games("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, aliases TEXT, photo TEXT, caption TEXT)"
+)
+db.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, first_seen TEXT DEFAULT CURRENT_TIMESTAMP)")
+db.commit()
+
+dp = Dispatcher()
+
+
+def norm(s: str) -> str:
+    return re.sub(r"[^0-9a-zа-яё]+", "", s.lower().replace("ё", "е"))
+
+
+def all_games():
+    return db.execute("SELECT * FROM games ORDER BY id").fetchall()
+
+
+def find_game(query: str):
+    q = norm(query)
+    if not q:
+        return None
+    best, best_score = None, 0.0
+    for g in all_games():
+        names = [g["title"]] + [a for a in (g["aliases"] or "").split("|") if a]
+        for name in names:
+            n = norm(name)
+            if not n:
+                continue
+            if q == n:
+                return g
+            score = difflib.SequenceMatcher(None, q, n).ratio()
+            if len(q) >= 4 and (q in n or n in q):
+                score = max(score, 0.85)
+            if score > best_score:
+                best, best_score = g, score
+    return best if best_score >= 0.7 else None
+
+
+def games_keyboard():
+    rows = [[InlineKeyboardButton(text=g["title"], callback_data=f"g:{g['id']}")] for g in all_games()[:30]]
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+async def is_subscribed(bot: Bot, user_id: int) -> bool:
+    if not CHANNEL_ID:
+        return True  # канал ещё не настроен — не блокируем (для теста)
+    try:
+        m = await bot.get_chat_member(CHANNEL_ID, user_id)
+    except Exception:
+        logging.exception("get_chat_member failed (бот админ в канале? верный CHANNEL_ID?)")
+        return False
+    if m.status in ("member", "administrator", "creator"):
+        return True
+    return m.status == "restricted" and bool(getattr(m, "is_member", False))
+
+
+def sub_keyboard(game_id: int):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📢 Подписаться на канал", url=CHANNEL_LINK)],
+            [InlineKeyboardButton(text="✅ Я подписался, проверить", callback_data=f"chk:{game_id}")],
+        ]
+    )
+
+
+async def deliver(bot: Bot, chat_id: int, user_id: int, game, via: Message | None = None):
+    """Проверить подписку и выдать пост либо попросить подписаться."""
+    if await is_subscribed(bot, user_id):
+        await bot.send_photo(chat_id, game["photo"], caption=game["caption"] or None)
+        return True
+    await bot.send_message(
+        chat_id,
+        f"Чтобы получить «{game['title']}», подпишись на наш канал, "
+        "потом нажми «Я подписался».",
+        reply_markup=sub_keyboard(game["id"]),
+    )
+    return False
+
+
+WELCOME = (
+    "Привет! 👋 Выбери игру, которую ищешь, кнопкой ниже:"
+)
+
+
+@dp.message(CommandStart())
+async def start(m: Message, command: CommandObject):
+    db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (m.from_user.id,))
+    db.commit()
+    arg = (command.args or "").strip()
+    if arg.startswith("g") and arg[1:].isdigit():  # ссылка вида t.me/бот?start=g3
+        g = db.execute("SELECT * FROM games WHERE id=?", (int(arg[1:]),)).fetchone()
+        if g:
+            await deliver(m.bot, m.chat.id, m.from_user.id, g)
+            return
+    await m.answer(WELCOME, reply_markup=games_keyboard())
+
+
+@dp.callback_query(F.data.startswith("g:"))
+async def pick(c: CallbackQuery):
+    g = db.execute("SELECT * FROM games WHERE id=?", (int(c.data[2:]),)).fetchone()
+    await c.answer()
+    if g:
+        await deliver(c.bot, c.message.chat.id, c.from_user.id, g)
+
+
+@dp.callback_query(F.data.startswith("chk:"))
+async def check(c: CallbackQuery):
+    g = db.execute("SELECT * FROM games WHERE id=?", (int(c.data[4:]),)).fetchone()
+    if not g:
+        await c.answer("Игра не найдена", show_alert=True)
+        return
+    if await is_subscribed(c.bot, c.from_user.id):
+        await c.answer("Подписка есть ✅")
+        await deliver(c.bot, c.message.chat.id, c.from_user.id, g)
+    else:
+        await c.answer("Подписки пока не вижу. Подпишись и нажми ещё раз.", show_alert=True)
+
+
+# ---------- админ ----------
+
+def is_admin(m: Message) -> bool:
+    return m.from_user and m.from_user.id in ADMIN_IDS
+
+
+@dp.message(F.photo, F.caption.startswith("/add"), is_admin)
+async def add_game(m: Message):
+    body = m.caption[len("/add"):].strip()
+    if "|" not in body:
+        await m.answer("Формат подписи к фото:\n/add Название, синоним, синоним | Текст поста")
+        return
+    names, text = body.split("|", 1)
+    parts = [p.strip() for p in names.split(",") if p.strip()]
+    if not parts:
+        await m.answer("Название пустое.")
+        return
+    text = text.strip()
+    if len(text) > 1024:
+        await m.answer(f"Текст {len(text)} символов, у подписи к фото лимит 1024. Сократи.")
+        return
+    cur = db.execute(
+        "INSERT INTO games(title, aliases, photo, caption) VALUES(?,?,?,?)",
+        (parts[0], "|".join(parts[1:]), m.photo[-1].file_id, text),
+    )
+    db.commit()
+    await m.answer(f"Добавил #{cur.lastrowid}: {parts[0]}\nПрямая ссылка для инсты: t.me/{(await m.bot.me()).username}?start=g{cur.lastrowid}")
+
+
+@dp.message(Command("list"), is_admin)
+async def list_games(m: Message):
+    rows = all_games()
+    uname = (await m.bot.me()).username
+    n_users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    text = "\n".join(f"#{g['id']} {g['title']} — t.me/{uname}?start=g{g['id']}" for g in rows) or "Игр пока нет."
+    await m.answer(f"{text}\n\nПользователей: {n_users}")
+
+
+@dp.message(Command("del"), is_admin)
+async def del_game(m: Message, command: CommandObject):
+    if not (command.args or "").strip().isdigit():
+        await m.answer("Напиши: /del 3")
+        return
+    db.execute("DELETE FROM games WHERE id=?", (int(command.args),))
+    db.commit()
+    await m.answer("Удалил.")
+
+
+@dp.message(Command("help"), is_admin)
+async def admin_help(m: Message):
+    await m.answer(
+        "Админ-команды:\n"
+        "• Отправь ФОТО с подписью: /add Название, синоним | Текст поста — добавить игру\n"
+        "• /list — игры и ссылки для инсты\n"
+        "• /del N — удалить игру\n"
+        "• Перешли сюда любой пост из канала — покажу CHANNEL_ID\n"
+        "• /test — проверить, видит ли бот твою подписку"
+    )
+
+
+@dp.message(Command("test"), is_admin)
+async def test_sub(m: Message):
+    ok = await is_subscribed(m.bot, m.from_user.id)
+    await m.answer(f"CHANNEL_ID={CHANNEL_ID}\nПодписка: {'да' if ok else 'нет / бот не админ / неверный id'}")
+
+
+@dp.message(F.forward_origin.func(lambda o: isinstance(o, MessageOriginChannel)), is_admin)
+async def channel_id(m: Message):
+    await m.answer(f"CHANNEL_ID = {m.forward_origin.chat.id}")
+
+
+# ---------- любой другой текст: снова показать кнопки ----------
+
+@dp.message(F.text, ~F.text.startswith("/"))
+async def any_text(m: Message):
+    await m.answer("Выбери игру кнопкой 👇", reply_markup=games_keyboard())
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    bot = Bot(BOT_TOKEN)
+    await bot.delete_webhook(drop_pending_updates=False)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
