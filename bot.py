@@ -25,6 +25,7 @@ from aiogram.types import (
     Message,
     MessageOriginChannel,
 )
+from aiogram.utils.text_decorations import html_decoration
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0") or 0)
@@ -45,6 +46,8 @@ db.execute(
     "CREATE TABLE IF NOT EXISTS visits("
     "date TEXT DEFAULT CURRENT_TIMESTAMP, user_id INTEGER, username TEXT, param TEXT)"
 )
+if "html" not in [r["name"] for r in db.execute("PRAGMA table_info(games)")]:
+    db.execute("ALTER TABLE games ADD COLUMN html INTEGER DEFAULT 0")
 db.commit()
 
 dp = Dispatcher()
@@ -110,11 +113,12 @@ async def deliver(bot: Bot, chat_id: int, user_id: int, game, via: Message | Non
     """Проверить подписку и выдать пост либо попросить подписаться."""
     if await is_subscribed(bot, user_id):
         photos = game["photo"].split("|")  # в базе file_id через |
+        mode = "HTML" if game["html"] else None
         if len(photos) == 1:
-            await bot.send_photo(chat_id, photos[0], caption=game["caption"] or None)
+            await bot.send_photo(chat_id, photos[0], caption=game["caption"] or None, parse_mode=mode)
         else:  # альбом: текст ставится к первой картинке
             media = [
-                InputMediaPhoto(media=p, caption=(game["caption"] or None) if i == 0 else None)
+                InputMediaPhoto(media=p, caption=(game["caption"] or None) if i == 0 else None, parse_mode=mode)
                 for i, p in enumerate(photos)
             ]
             await bot.send_media_group(chat_id, media)
@@ -198,6 +202,26 @@ def is_admin(m: Message) -> bool:
 albums: dict[str, list[Message]] = {}  # media_group_id -> сообщения альбома
 
 
+def formatted_text(m: Message) -> str:
+    """Текст после | вместе с форматированием (скрытый, цитата, жирный, ссылки)."""
+    caption = m.caption
+    start = caption.index("|") + 1
+    start += len(caption[start:]) - len(caption[start:].lstrip())
+    text = caption[start:].rstrip()
+
+    def units(x: str) -> int:  # Telegram считает позиции в UTF-16
+        return len(x.encode("utf-16-le")) // 2
+
+    begin, size = units(caption[:start]), units(text)
+    entities = []
+    for e in m.caption_entities or []:
+        left = max(e.offset - begin, 0)
+        right = min(e.offset + e.length - begin, size)
+        if right > left:
+            entities.append(e.model_copy(update={"offset": left, "length": right - left}))
+    return html_decoration.unparse(text, entities)
+
+
 def photo_ids(m: Message, album: list[Message] | None) -> str:
     return "|".join(x.photo[-1].file_id for x in (album or [m]))
 
@@ -237,8 +261,8 @@ async def add_game(m: Message, album: list[Message] | None = None):
         await m.answer(f"Текст {len(text)} символов, у подписи к фото лимит 1024. Сократи.")
         return
     cur = db.execute(
-        "INSERT INTO games(title, aliases, photo, caption) VALUES(?,?,?,?)",
-        (parts[0], "|".join(parts[1:]), photo_ids(m, album), text),
+        "INSERT INTO games(title, aliases, photo, caption, html) VALUES(?,?,?,?,1)",
+        (parts[0], "|".join(parts[1:]), photo_ids(m, album), formatted_text(m)),
     )
     db.commit()
     await m.answer(f"Добавил #{cur.lastrowid}: {parts[0]} (фото: {len(album or [m])})\nПрямая ссылка для инсты: t.me/{(await m.bot.me()).username}?start=g{cur.lastrowid}")
@@ -258,8 +282,8 @@ async def edit_game(m: Message, album: list[Message] | None = None):
         await m.answer("Название пустое или текст длиннее 1024 символов.")
         return
     cur = db.execute(
-        "UPDATE games SET title=?, aliases=?, photo=?, caption=? WHERE id=?",
-        (parts[0], "|".join(parts[1:]), photo_ids(m, album), text, int(head)),
+        "UPDATE games SET title=?, aliases=?, photo=?, caption=?, html=1 WHERE id=?",
+        (parts[0], "|".join(parts[1:]), photo_ids(m, album), formatted_text(m), int(head)),
     )
     db.commit()
     await m.answer(f"Обновил #{head}. Фото: {len(album or [m])}." if cur.rowcount else f"Игры #{head} нет. Номера смотри в /list.")
