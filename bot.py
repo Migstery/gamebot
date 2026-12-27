@@ -29,6 +29,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "0") or 0)
 CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "https://t.me/+C_5F0i5IvNpiZDUx")
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
+NOTIFY_ID = int(os.environ.get("NOTIFY_ID", "0") or 0)  # кому слать уведомления о переходах с сайта
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -39,6 +40,10 @@ db.execute(
     "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, aliases TEXT, photo TEXT, caption TEXT)"
 )
 db.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, first_seen TEXT DEFAULT CURRENT_TIMESTAMP)")
+db.execute(
+    "CREATE TABLE IF NOT EXISTS visits("
+    "date TEXT DEFAULT CURRENT_TIMESTAMP, user_id INTEGER, username TEXT, param TEXT)"
+)
 db.commit()
 
 dp = Dispatcher()
@@ -119,11 +124,33 @@ WELCOME = (
 )
 
 
+async def track_source(m: Message, param: str):
+    """Записать переход по ссылке ?start=param и один раз уведомить о новом человеке."""
+    user = m.from_user
+    first = not db.execute(
+        "SELECT 1 FROM visits WHERE user_id=? AND param=?", (user.id, param)
+    ).fetchone()
+    db.execute(
+        "INSERT INTO visits(user_id, username, param) VALUES(?,?,?)",
+        (user.id, user.username, param),
+    )
+    db.commit()
+    logging.info("start param=%s user_id=%s username=%s", param, user.id, user.username)
+    if first and NOTIFY_ID:
+        who = f"@{user.username}" if user.username else f"{user.full_name} (id {user.id}, без username)"
+        try:
+            await m.bot.send_message(NOTIFY_ID, f"Новый пользователь с сайта: {who}")
+        except Exception:
+            logging.exception("не удалось отправить уведомление")
+
+
 @dp.message(CommandStart())
 async def start(m: Message, command: CommandObject):
     db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (m.from_user.id,))
     db.commit()
     arg = (command.args or "").strip()
+    if arg and not (arg.startswith("g") and arg[1:].isdigit()):
+        await track_source(m, arg)
     if arg.startswith("g") and arg[1:].isdigit():  # ссылка вида t.me/бот?start=g3
         g = db.execute("SELECT * FROM games WHERE id=?", (int(arg[1:]),)).fetchone()
         if g:
@@ -294,6 +321,16 @@ async def test_sub(m: Message):
 @dp.message(F.forward_origin.func(lambda o: isinstance(o, MessageOriginChannel)), is_admin)
 async def channel_id(m: Message):
     await m.answer(f"CHANNEL_ID = {m.forward_origin.chat.id}")
+
+
+@dp.message(F.text.regexp(r"^/(add|edit)\b"), is_admin)
+async def need_photo(m: Message):
+    await m.answer("Эта команда работает только с ФОТО: прикрепи картинку (как фото, не файлом) и напиши команду в подписи под ней.")
+
+
+@dp.message(F.document, F.caption.regexp(r"^/(add|edit)\b"), is_admin)
+async def need_photo_not_file(m: Message):
+    await m.answer("Ты отправил картинку файлом. Отправь её как ФОТО (сними галочку «Сжать» / выбери «Фото»).")
 
 
 # ---------- любой другой текст: снова показать кнопки ----------
