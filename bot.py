@@ -21,6 +21,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
     MessageOriginChannel,
 )
@@ -108,7 +109,15 @@ def sub_keyboard(game_id: int):
 async def deliver(bot: Bot, chat_id: int, user_id: int, game, via: Message | None = None):
     """Проверить подписку и выдать пост либо попросить подписаться."""
     if await is_subscribed(bot, user_id):
-        await bot.send_photo(chat_id, game["photo"], caption=game["caption"] or None)
+        photos = game["photo"].split("|")  # в базе file_id через |
+        if len(photos) == 1:
+            await bot.send_photo(chat_id, photos[0], caption=game["caption"] or None)
+        else:  # альбом: текст ставится к первой картинке
+            media = [
+                InputMediaPhoto(media=p, caption=(game["caption"] or None) if i == 0 else None)
+                for i, p in enumerate(photos)
+            ]
+            await bot.send_media_group(chat_id, media)
         return True
     await bot.send_message(
         chat_id,
@@ -186,8 +195,34 @@ def is_admin(m: Message) -> bool:
     return m.from_user and m.from_user.id in ADMIN_IDS
 
 
+albums: dict[str, list[Message]] = {}  # media_group_id -> сообщения альбома
+
+
+def photo_ids(m: Message, album: list[Message] | None) -> str:
+    return "|".join(x.photo[-1].file_id for x in (album or [m]))
+
+
+# Альбом приходит отдельными сообщениями, подпись есть только у одного: собираем их вместе.
+# Этот обработчик должен стоять ВЫШЕ /add и /edit.
+@dp.message(F.photo, F.media_group_id, is_admin)
+async def collect_album(m: Message):
+    group = m.media_group_id
+    if group in albums:
+        albums[group].append(m)
+        return
+    albums[group] = [m]
+    await asyncio.sleep(2)  # ждём остальные фото
+    album = sorted(albums.pop(group), key=lambda x: x.message_id)
+    for x in album:
+        caption = x.caption or ""
+        if caption.startswith("/add"):
+            await add_game(x, album)
+        elif caption.startswith("/edit"):
+            await edit_game(x, album)
+
+
 @dp.message(F.photo, F.caption.startswith("/add"), is_admin)
-async def add_game(m: Message):
+async def add_game(m: Message, album: list[Message] | None = None):
     body = m.caption[len("/add"):].strip()
     if "|" not in body:
         await m.answer("Формат подписи к фото:\n/add Название, синоним, синоним | Текст поста")
@@ -203,14 +238,14 @@ async def add_game(m: Message):
         return
     cur = db.execute(
         "INSERT INTO games(title, aliases, photo, caption) VALUES(?,?,?,?)",
-        (parts[0], "|".join(parts[1:]), m.photo[-1].file_id, text),
+        (parts[0], "|".join(parts[1:]), photo_ids(m, album), text),
     )
     db.commit()
-    await m.answer(f"Добавил #{cur.lastrowid}: {parts[0]}\nПрямая ссылка для инсты: t.me/{(await m.bot.me()).username}?start=g{cur.lastrowid}")
+    await m.answer(f"Добавил #{cur.lastrowid}: {parts[0]} (фото: {len(album or [m])})\nПрямая ссылка для инсты: t.me/{(await m.bot.me()).username}?start=g{cur.lastrowid}")
 
 
 @dp.message(F.photo, F.caption.startswith("/edit"), is_admin)
-async def edit_game(m: Message):
+async def edit_game(m: Message, album: list[Message] | None = None):
     body = m.caption[len("/edit"):].strip()
     head, _, rest = body.partition(" ")
     if not head.isdigit() or "|" not in rest:
@@ -224,10 +259,10 @@ async def edit_game(m: Message):
         return
     cur = db.execute(
         "UPDATE games SET title=?, aliases=?, photo=?, caption=? WHERE id=?",
-        (parts[0], "|".join(parts[1:]), m.photo[-1].file_id, text, int(head)),
+        (parts[0], "|".join(parts[1:]), photo_ids(m, album), text, int(head)),
     )
     db.commit()
-    await m.answer(f"Обновил #{head}." if cur.rowcount else f"Игры #{head} нет. Номера смотри в /list.")
+    await m.answer(f"Обновил #{head}. Фото: {len(album or [m])}." if cur.rowcount else f"Игры #{head} нет. Номера смотри в /list.")
 
 
 pending_broadcast: dict[int, tuple[int, int]] = {}  # admin_id -> (chat_id, message_id)
@@ -303,6 +338,7 @@ async def admin_help(m: Message):
     await m.answer(
         "Админ-команды:\n"
         "• Отправь ФОТО с подписью: /add Название, синоним | Текст поста — добавить игру\n"
+        "• Можно отправить до 10 фото одним альбомом, команду пиши в подписи\n"
         "• Фото с подписью: /edit НОМЕР Название | Текст — заменить игру (ссылка та же)\n"
         "• /broadcast — ответом на свой пост: разослать всем, кто нажал Старт\n"
         "• /list — игры и ссылки для инсты\n"
